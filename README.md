@@ -325,6 +325,12 @@ different live channel (`bench/apple_live.py`; at 192: finals 1.2 s p50,
 and about 100 Chinese-to-English ones (the translator is the limit: 30 ms a
 piece up to 96 streams, 0.8 s at 128, 7.6 s at 160).
 
+The same protocol is served for English by `gpu/nemotron-speech`
+(experimental): NVIDIA's streaming Nemotron model on an NVIDIA GPU, for a
+setup without a Mac. One RTX 3060 12 GB kept up with 160 streams (finals
+1.36 s p50, 1.68 s p95 after the speech); it heard as many of the stations'
+captioned words as Apple speech, but writes numbers as words. See INSTALL.md.
+
 If the server doesn't answer when the session starts, the session uses the
 chunked speech server throughout; if it drops during a session, the relay
 reconnects with backoff (1 s doubling to 30 s) and the chunked server covers

@@ -12,7 +12,46 @@ The relay itself is not the limit: each channel runs in its own process,
 about 3-6 % of a CPU core per stream (PyAV demuxing, audio decoding,
 segmenting).
 
-## NVIDIA RTX 3060 12 GB
+The numbers below for Whisper and Seamless are for the chunked speech
+server. The streamed servers ("ASR: Apple") are in the next section.
+
+## Streamed speech (Apple, NVIDIA)
+
+Channels set to "ASR: Apple" stream their audio to a speech server that
+answers sentence by sentence: `mac/apple-speech` on a Mac, or
+`gpu/nemotron-speech` (experimental, English only) on an NVIDIA GPU. The
+video runs about 6 s behind the source (8 s translated) instead of about
+20-27 s. Capacity was measured with `bench/apple_live.py` (one live channel
+per stream) and `bench/apple_bench.py` (one recording, sent in real time to
+every stream). Latency is the time from the end of speech to its final
+result, p50 / p95. Setup is in INSTALL.md; how it works is in README.md
+("Apple speech stream").
+
+| Server | Audio | Streams that kept up | Latency there |
+|---|---|---|---|
+| Mac mini M4, `mac/apple-speech` | English, different live channels | about 190 | 1.2 / 2.6 s at 192 |
+| Mac mini M4 | English, one news recording | about 150 | p95 4.2 s at 168 |
+| Mac mini M4 | Chinese to English | about 100 | translation 30 ms a sentence up to 96, 0.8 s at 128 |
+| RTX 3060 12 GB, `gpu/nemotron-speech`, bf16 | English, audiobook recording | about 160 | 1.36 / 1.68 s at 160; 1.84 / 2.96 s at 192 |
+| RTX 3060 12 GB, fp32 | English, audiobook recording | about 96 | 1.17 / 1.45 s at 96; 2.46 / 3.35 s at 128 |
+
+One stream alone: about 0.9 s (Mac, `APPLE_FAST`) and 0.9 s (RTX 3060).
+
+Accuracy against the stations' own CEA-608 captions (`tools/wer608.py`, 10 min
+of two over-the-air English channels, the same audio sent to both servers):
+
+| Channel | Words of the station's captions heard: Apple | NVIDIA |
+|---|---|---|
+| Sports broadcast | 88 % | 89 % |
+| Mixed programme and ads | 79 % | 81 % |
+
+The station's captions are not ground truth: live captions lag, paraphrase
+and leave words out. One channel captioned only about two thirds of what was
+said. The two servers hear about the same words. Apple's captions read
+cleaner: it writes numbers as digits, and more of its results are whole
+sentences.
+
+## NVIDIA RTX 3060 12 GB (chunked speech server)
 
 ASR server with `ASR_BACKEND=cuda`, `ASR_PARALLEL=8`, `SEAMLESS_PARALLEL=8`,
 batching on (`WHISPER_BATCH`/`SEAMLESS_BATCH` 8); relay "ASR parallel" 16.
@@ -55,7 +94,7 @@ GPU memory: about 8-10 GB with Whisper large-v3 and Seamless loaded.
 
 About **30 streams**, twice as many, for about 30 s more delay (below).
 
-## Mac mini M4
+## Mac mini M4 (chunked speech server)
 
 `mac/install.sh` (Whisper large-v3 on MLX, Seamless and NLLB on the GPU via
 PyTorch MPS), relay "ASR parallel" 1: the Mac's GPU decodes one chunk at a
@@ -85,7 +124,7 @@ than Seamless). Mixed, the two share the queue: count about 1.5 Seamless
 channels per Whisper channel. Long chunks don't help on the Mac (at 7
 streams: 15 s median, 18 of 88 chunks skipped).
 
-## CPU only (Intel i5-11400, 8 of its 12 threads)
+## CPU only (Intel i5-11400, 8 of its 12 threads; chunked speech server)
 
 `ASR_BACKEND=cpu` (docs/CPU.md): Whisper large-v3-turbo in int8; foreign
 languages are transcribed and translated by NLLB, also on the CPU. No
@@ -111,6 +150,19 @@ Seamless.
 | `SEAMLESS_PARALLEL` | 1 | 8 |
 | `WHISPER_BATCH`, `SEAMLESS_BATCH` | 8 (unused at 1) | 8 |
 | `WHISPER_WORKERS` | - | 2 |
+
+Streamed speech ("ASR: Apple"):
+
+| | Mac (`mac/apple-speech`) | NVIDIA (`gpu/nemotron-speech`) |
+|---|---|---|
+| `MAX_SESSIONS` | 128 (default) | 128 (default) |
+| precision | - | `NEMOTRON_AMP=bf16` (default; fp32 holds about 96 streams) |
+| relay `APPLE_FAST` | 1 (default) | ignored |
+| relay `APPLE_DELAY` | 6 (default) | 6 (default) |
+
+The relay has one "Apple speech URL", so it uses one of the two servers.
+Channels the server can't do (another language, or a server that is down or
+overloaded) use the chunked speech server.
 
 ## Long chunks
 

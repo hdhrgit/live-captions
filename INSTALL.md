@@ -115,6 +115,57 @@ Apple's translator has no Hebrew or Persian (`/health` shows them as
 (`speech`, `dictation`) and `translation_to_en`. A channel whose language
 the Mac can't do falls back to the speech server.
 
+### Optional: NVIDIA GPU speech (experimental, English only)
+
+The same streamed captions as Apple speech, from a Linux box with an NVIDIA
+GPU instead of a Mac: [nvidia/nemotron-speech-streaming-en-0.6b](https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b)
+(NeMo, cache-aware streaming) in `gpu/nemotron-speech`. It answers like the
+Apple speech server, so the relay needs nothing else. It only does English:
+channels in other languages stay on the speech server.
+
+Needs an NVIDIA GPU with 8 GB of memory or more (the model takes about 5 GB;
+160 streams peaked at 7.6 GB), a driver for CUDA 12.6 or later, and about
+12 GB of disk (torch, NeMo and the 2.5 GB model). The installer does not
+install NVIDIA drivers. As root, on the GPU box:
+
+```sh
+git clone <repository-url> ~/captions-dvr && cd ~/captions-dvr
+./gpu/nemotron-speech/install.sh
+# optional: PORT=8098 MAX_SESSIONS=128 ./gpu/nemotron-speech/install.sh
+```
+
+It installs torch and NeMo 2.7.3 (into `/venv/main` if that exists, else
+`/opt/nemotron-speech/venv`), downloads the model, writes the settings to
+`/opt/nemotron-speech/env`, runs the server as the supervisor service
+`nemotron-speech` (or with nohup if there is no supervisor), and finishes
+with `curl http://localhost:8098/health`.
+Log: `/var/log/nemotron-speech.log`.
+
+Then, as for the Mac, set "Apple speech URL" in the relay's web page to
+`http://<gpu-box>:8098` and a channel's "ASR" to "Apple". The relay uses one
+Apple speech URL, so it's this server or a Mac, not both.
+
+Measured on an RTX 3060 12 GB (`bench/apple_bench.py`, 60 s of English
+audiobook speech per stream in real time; seconds from the end of speech to
+its final result, p50 / p95):
+
+| Streams | bf16 (default) | fp32 (`NEMOTRON_AMP=fp32`) |
+|---|---|---|
+| 1 | 0.93 / 1.16 | 0.90 / 1.14 |
+| 96 | 1.19 / 1.48 | 1.17 / 1.45 |
+| 128 | 1.27 / 1.57 | 2.46 / 3.35 |
+| 160 | 1.36 / 1.68 | too slow: 8.4 / 11.7, audio dropped |
+| 192 | 1.84 / 2.96 | |
+
+Against the stations' own captions (10 min of two over-the-air channels,
+the same audio for both), it heard as many of the captioned words as Apple
+speech: 89 % against 88 % and 81 % against 79 %. Apple's captions still read
+cleaner: it writes numbers as digits ("15 points" against "fifteen points")
+and its results are whole sentences more often.
+
+Settings are in `/opt/nemotron-speech/env` (see `gpu/nemotron-speech/README.md`);
+after a change, `supervisorctl restart nemotron-speech`.
+
 ## 2. Channels DVR box (dvr-host): relay
 
 Requirements: Debian or Ubuntu with systemd. No ffmpeg is needed, because
