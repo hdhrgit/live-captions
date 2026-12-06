@@ -14,6 +14,7 @@ services:
       ASR_BACKEND: remote
       ASR_URL: ${ASR_URL:-http://asr-host:8096}   # set in .env: the Mac running asr_server.py
       ASR_TIMEOUT: "10"
+      APPLE_URL: ${APPLE_URL:-}   # optional: Apple speech server (mac/apple-speech), for channels set to ASR: Apple
       AC4_FFMPEG: ${AC4_FFMPEG:-}
       EPG_TRANSLATE: ${EPG_TRANSLATE:-0}   # 1: English programme guide (NLLB; downloads the model if missing)
       CUE_BLANK: ${CUE_BLANK:-}   # text of an optional blank cue after each caption (off when empty)

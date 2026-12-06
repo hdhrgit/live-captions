@@ -299,6 +299,11 @@ class Config:
                 self.settings["asr_parallel"] = n
             if "archive" in changes:
                 self.settings["archive"] = bool(changes["archive"])
+            if "apple_url" in changes:
+                url = str(changes["apple_url"] or "").strip().rstrip("/")
+                if url and not re.match(r"https?://[^/\s]+", url):
+                    raise ValueError("apple_url must be an http URL like http://mac:8098")
+                self.settings["apple_url"] = url
             if "audio_ffmpeg" in changes:
                 path = str(changes["audio_ffmpeg"] or "").strip()
                 if path and not os.access(path, os.X_OK):
@@ -374,6 +379,13 @@ class Config:
                 if changes["mt"] not in ("nllb", "whisper", "seamless"):
                     raise ValueError("mt must be seamless, nllb or whisper")
                 c["mt"] = changes["mt"]
+            if "asr" in changes:
+                if changes["asr"] not in ("", "server", "apple"):
+                    raise ValueError("asr must be server or apple")
+                if changes["asr"] == "apple":
+                    c["asr"] = "apple"
+                else:
+                    c.pop("asr", None)
             if "captions" in changes:
                 if changes["captions"] not in ("source", "generate"):
                     raise ValueError("captions must be generate or source")

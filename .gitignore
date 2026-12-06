@@ -7,3 +7,4 @@ dist/
 relay/channels.json
 .clips/
 tests/report/
+.build/

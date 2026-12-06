@@ -177,6 +177,13 @@ on the LAN.
 | `EPG_TRANSLATE` | 0 | 1: translate `/epg.xml` into English with NLLB on the relay's CPU; the model (1.4 GB) downloads by itself into `models/` next to `CHANNELS_FILE` (`NLLB_MODEL` to put it elsewhere). It is loaded only for programmes not translated before, takes about 3 GB of RAM while it translates, and is unloaded after a job |
 | `EPG_NLLB_KEEP` | 60 | seconds the guide translation model stays loaded after its last job |
 | `LONG_DELAY` | 50 | video delay (s) of channels with long chunks |
+| `APPLE_URL` | | the Apple speech server (mac/apple-speech, e.g. `http://asr-host:8098`) for channels set to "ASR: Apple"; the web page setting wins |
+| `APPLE_DELAY`, `APPLE_MIN_LEAD` | 6, 1.5 | video delay (s) of a session on the Apple speech server, and the lead below which it re-anchors (a pause in playback) |
+| `APPLE_DELAY_TRANSLATED`, `APPLE_FINALIZE` | 8, 5 | video delay (s) of an Apple session that translates (finals only), and how long (s) the Mac leaves text open before closing it, so long sentences are translated in pieces (server API 2, `finalize=`) |
+| `APPLE_BURST` | 0 | start buffer (s) of an Apple session: released at once on tune so the player starts with that much buffered, for sources that deliver late; costs as much startup time and delay |
+| `APPLE_EARLY` | 1 | show the settled start of a sentence before its final (English), cut at a clause end or about a line |
+| `APPLE_FAST` | 1 | ask the Apple recognizer for `.fastResults`: finals 0.9 s after the speech instead of 2.9 s (p50, Mac mini M4), text nearly the same |
+| `APPLE_MARGIN`, `APPLE_MAX_LATE` | 0.5, 8 | a final result whose speech has already gone out is shown this far ahead of the output, unless it is more than `APPLE_MAX_LATE` s late (then dropped, `apple_stale`) |
 
 ## Speech coverage and the hallucination guard
 
@@ -293,6 +300,88 @@ the main (Seamless) request, so the main track never waits.
 ### `GET /health`
 
 Returns `200 {"ok": true, "model": "..."}`.
+
+## Apple speech stream (`mac/apple-speech`)
+
+For channels set to "ASR: Apple" (channel option `"asr": "apple"`;
+stateless: `asr=apple`), the relay streams the audio to a server running
+macOS 26's on-device speech recognizer (SpeechAnalyzer) instead of posting
+chunks, so the video only needs `APPLE_DELAY` (6 s) of delay instead of
+`DELAY` (20 s). Measured on a Mac mini M4 with a news channel: finals 0.9 s
+after each sentence. Finals alone come at the end of a sentence, often 5-9 s
+long, so English captions also show the start of a sentence early: the part
+of the recognizer's volatile text that has stopped changing, cut at a clause
+end or about a line (`APPLE_EARLY`; the volatile results carry no word
+times, so these pieces are timed from the speaking rate). The final then adds
+only the rest. On a news channel for 5 minutes at a 6 s delay: 116 cues (84 early),
+none late, no pause in playback. Translated channels show finals only, but
+the Mac closes text left open for `APPLE_FINALIZE` (5 s), so long sentences
+(Chinese news reads 10-20 s without a pause) come in pieces: CCTV-13 for 5
+minutes at 8 s, 78 cues, 4 late, none dropped; translation 30-40 ms a piece.
+One Mac mini M4 kept up with about 190 English streams at once, each from a
+different live channel (`bench/apple_live.py`; at 192: finals 1.2 s p50,
+2.6 s p95; at 224 half the finals were later than the 6 s delay), or about
+150 copies of one news recording (`bench/apple_bench.py`; at 168 p95 4.2 s),
+and about 100 Chinese-to-English ones (the translator is the limit: 30 ms a
+piece up to 96 streams, 0.8 s at 128, 7.6 s at 160).
+
+If the server doesn't answer when the session starts, the session uses the
+chunked speech server throughout; if it drops during a session, the relay
+reconnects with backoff (1 s doubling to 30 s) and the chunked server covers
+the gap as far as the short delay allows. While most of its streams are more
+than `OVERLOAD_LAG` (15 s) of audio behind, the server refuses new streams
+(503, `/health` `"overloaded": true`) and new sessions use the chunked
+server; a stream whose client has closed frees its place at once and gets at
+most `FINISH_TIMEOUT` (5 s) to finish its audio.
+
+Audio in another language than English (the channel's language, or the one
+detected on that source before) is recognized in that language, by
+SpeechTranscriber or, for languages it lacks, DictationTranscriber, and
+each final sentence is translated to English on the Mac (Translation
+framework, the language downloaded in System Settings > General > Language &
+Region > Translation Languages; Hebrew and Persian are not offered). The
+relay uses the stream only if the server's `/health` lists a recognizer for
+the language and its translation as installed; translated text is spread
+over the sentence's speech.
+
+### `POST /v1/stream?locale=en-US[&translate=en][&finalize=5]`
+
+One connection per channel session. Request body: raw 16 kHz mono signed
+16-bit little-endian PCM, sent as it arrives, until the client closes (no
+`Content-Length`). Response `200 application/x-ndjson`, one JSON object per
+line as results come in, times in seconds from the start of the
+connection's audio:
+
+```json
+{"final": true, "text": "The storm moved east.", "start": 1.2, "end": 2.4,
+ "words": [["The", 1.2, 1.38], ["storm", 1.38, 1.7], ["moved", 1.7, 2.0], ["east.", 2.0, 2.4]]}
+```
+
+- `final: false` results (volatile, may still change) are not shown: CEA-608
+  pop-on captions can't be revised. Only finals become cues, each sentence
+  on its own words' times.
+- `locale=zh-CN&translate=en` (API 2): `"text"` is the English translation,
+  `"source_text"` the transcript, `"translate_ms"` the time it took (or
+  `"translate_error"`); `"words"` stay the source words. `finalize=5`:
+  text left open for 5 s is finalized then (`SpeechAnalyzer.finalize`).
+- `{"error": "..."}` and the server closes the connection.
+- Query `volatile=0|1`, `fast=0|1`: the recognizer's volatile results and
+  `.fastResults` (server defaults `VOLATILE=1`, `FAST=0`).
+
+### `GET /health` (Apple)
+
+`{"ok": true, "backend": "apple", "api": 2, "sessions": 1, "max_sessions": 128,
+"overloaded": false, "overload_lag_s": 15,
+"streams": [{"lang", "engine", "audio_s", "finals", "lag_s", "result_lag_s", "translate_ms_p50", ...}],
+"speech": [...], "dictation": [...], "speech_installed": [...],
+"translation_to_en": {"zh": "installed", "ko": "supported (not downloaded)", "he": "unsupported", ...}}`
+
+The relay's `/metrics` shows per channel `relay_channel_apple_up`,
+`..._apple_latency_seconds_sum/_count` (speech end arriving at the relay to
+its final result), `..._apple_e2e_seconds_sum/_count` (speech arriving at
+the relay to its caption on screen), `..._apple_late_cues_total` and
+`..._apple_reconnects_total`. `bench/apple_bench.py` measures the server's
+latency and how many streams it sustains.
 
 ## Running
 

@@ -69,6 +69,52 @@ launchctl kickstart -k gui/$(id -u)/com.captions-dvr.asr     # restart
 launchctl bootout gui/$(id -u)/com.captions-dvr.asr          # stop and unload
 ```
 
+### Optional: Apple speech (macOS 26 or later, short delay)
+
+macOS's on-device speech recognizer, streamed: each sentence's caption is
+ready about 1 s after it is spoken, so the video runs about 6-10 s behind
+the source instead of about 27 s (measured on a Mac mini M4 with a news
+channel). One Mac mini M4 handles about 150-190 English streams at once, or
+about 100 translated ones; keep `MAX_SESSIONS` at its default 128. Needs
+macOS 26 or later and Xcode 26 or its Command Line Tools (the macOS 26 SDK
+or later; `xcode-select --install`).
+It runs next to the Python service, on its own port (8098):
+
+```sh
+cd ~/src/captions-dvr
+./mac/apple-speech/install.sh
+# optional: PORT=8098 MAX_SESSIONS=128 APPLE_LOCALE=en-US ./mac/apple-speech/install.sh
+```
+
+The installer checks the macOS and SDK versions, builds with
+`swift build -c release`, installs `~/captions-apple-speech/bin/apple-speech`,
+downloads the en-US speech model, loads the LaunchAgent
+`com.captions-dvr.apple-speech` and finishes with
+`curl http://localhost:8098/health`. Log:
+`~/Library/Logs/captions-apple-speech.log`.
+
+Then in the relay's web page set "Apple speech URL" to `http://<mac-ip>:8098`
+and a channel's "ASR" to "Apple", and re-tune it.
+
+Other languages than English are recognized in their language and translated
+to English on the Mac (Translation framework). For each one:
+
+- the speech model: `LANGS=zh-CN,ko ./mac/apple-speech/install.sh` (give
+  the region for Chinese: a bare `zh` may get Taiwanese or Cantonese; the
+  installer prints which languages translate to English already);
+- the translation: System Settings > General > Language & Region >
+  Translation Languages, download the language (the server can't download
+  it by itself);
+- the channel's language set to it (e.g. `zh`), or detected on that source
+  before: the Apple stream doesn't detect the language.
+
+Apple's translator has no Hebrew or Persian (`/health` shows them as
+`unsupported`), so those channels stay on the speech server.
+
+`curl http://<mac-ip>:8098/health` lists the recognizers' languages
+(`speech`, `dictation`) and `translation_to_en`. A channel whose language
+the Mac can't do falls back to the speech server.
+
 ## 2. Channels DVR box (dvr-host): relay
 
 Requirements: Debian or Ubuntu with systemd. No ffmpeg is needed, because

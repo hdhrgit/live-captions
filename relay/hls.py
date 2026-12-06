@@ -139,7 +139,8 @@ class Segmenter:
             return
         s = self.ch.session
         lang = getattr(s, "language", None) or (self.ch.cfg.get("language") or "auto")
-        what = (f"{LABELS.get(main_mt(self.ch.cfg), '')} subtitles, {LANG_NAMES.get(lang, lang)}"
+        label = "Apple" if getattr(s, "apple", None) else LABELS.get(main_mt(self.ch.cfg), "")
+        what = (f"{label} subtitles, {LANG_NAMES.get(lang, lang)}"
                 if lang != "auto" else "detecting language")
         name = f"{self.ch.name} - " if self.ch.name else ""
         t0 = time.monotonic()

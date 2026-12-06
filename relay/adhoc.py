@@ -31,7 +31,7 @@ BACKENDS = {"sml": "seamless", "seamless": "seamless", "nllb": "nllb", "wsp": "w
 # Query parameters that /api/m3u passes on to each /api/stream URL.
 # Compare mode's backends and resolution are relay settings (web page), not
 # per URL.
-STREAM_PARAMS = ("mt", "lang", "pos", "compare", "chunk")
+STREAM_PARAMS = ("mt", "lang", "pos", "compare", "chunk", "asr")
 
 
 class Refused(Exception):
@@ -63,7 +63,7 @@ def allowed(url):
 
 
 # The relay's own query parameters, which end an unencoded source URL.
-PARAMS = ("mt", "lang", "pos", "compare", "chunk", "name", "chno", "chno_step", "chno_offset", "referer",
+PARAMS = ("mt", "lang", "pos", "compare", "chunk", "asr", "name", "chno", "chno_step", "chno_offset", "referer",
           "user_agent")
 
 
@@ -99,6 +99,8 @@ def options(q):
         o["c"] = 1
     if get("chunk") == "long":   # 20-28 s chunks, video ~50 s behind (relay.LONG_CHUNKS)
         o["k"] = 1
+    if get("asr") == "apple":   # Apple speech server, English audio (relay.Session.setup_apple)
+        o["s"] = "apple"
     if get("name"):
         o["n"] = get("name")[:80]
     for k, name in (("referer", "r"), ("user_agent", "a")):
@@ -145,6 +147,8 @@ def channel_cfg(cid):
          "headers": {k: o[n] for k, n in (("referer", "r"), ("user_agent", "a")) if o.get(n)}}
     if o.get("k"):
         c["long_chunks"] = True
+    if o.get("s") == "apple":
+        c["asr"] = "apple"
     if o.get("c"):   # burned-in compare video (backends and resolution: relay settings)
         c["compare"] = c["burn"] = True
     return c

@@ -90,6 +90,7 @@
     <label title="Show the 608/708 caption layout options (rows, centring); WebVTT subtitles don't need them"><input type="checkbox" id="adv"> Advanced (608/708)</label>
     <label title="Requests the speech server gets at once, across channels: 1 for the Mac (its GPU runs one at a time), 8-16 for an NVIDIA server (it decodes them in batches)">ASR parallel <select id="asrpar"></select></label>
     <label title="Keeps each chunk's audio and ASR result for ARCHIVE_MINUTES (debugging). Costs CPU and disk for every running channel."><input type="checkbox" id="archive"> Keep audio archive</label>
+    <label title="Apple speech server (mac/apple-speech on a Mac with macOS 26), for channels set to ASR: Apple; empty: not used"><input id="appleurl" size="22" placeholder="Apple speech URL (:8098)"></label>
     <label title="An ffmpeg binary that can decode AC-4 audio (ATSC 3.0), path inside the relay; empty: such channels can't be captioned"><input id="affmpeg" size="22" placeholder="audio ffmpeg (AC-4)"></label>
     <span id="cmpdef" title="Compare defaults: the backends burned into a channel in Compare mode (here and for /api/stream?compare=1), and the video resolution. Every extra backend costs Mac time."></span>
     <span id="count" class="muted"></span>
@@ -225,12 +226,14 @@ $("langs_t").addEventListener("click", async (ev) => {
   catch (e) { $("err").textContent = `Forget failed: ${e.message}`; }
 });
 $("affmpeg").addEventListener("change", (ev) => saveSettings({audio_ffmpeg: ev.target.value}));
+$("appleurl").addEventListener("change", (ev) => saveSettings({apple_url: ev.target.value}));
 $("archive").addEventListener("change", (ev) => saveSettings({archive: ev.target.checked}));
 $("asrpar").addEventListener("change", (ev) => saveSettings({asr_parallel: Number(ev.target.value)}));
 async function loadConf() {
   conf = await (await fetch("api/config", {cache: "no-store"})).json();
   $("version").textContent = conf.version ? `captions-dvr ${conf.version}` : "";
   $("affmpeg").value = (conf.settings || {}).audio_ffmpeg || "";
+  $("appleurl").value = (conf.settings || {}).apple_url || "";
   $("archive").checked = !!(conf.settings || {}).archive;
   $("asrpar").innerHTML = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32].map((n) =>
     `<option value="${n}" ${Number((conf.settings || {}).asr_parallel || 1) === n ? "selected" : ""}>${n}</option>`).join("");
@@ -300,7 +303,10 @@ function renderChannels() {
       <td><select data-f="mt" title="Translation: Seamless translates speech directly (best, the default); NLLB translates Whisper's transcript; Whisper translates directly">
         <option value="seamless" ${!c.mt || c.mt === "seamless" ? "selected" : ""}>MT: Seamless</option>
         <option value="nllb" ${c.mt === "nllb" ? "selected" : ""}>MT: NLLB</option>
-        <option value="whisper" ${c.mt === "whisper" ? "selected" : ""}>MT: Whisper</option></select></td>
+        <option value="whisper" ${c.mt === "whisper" ? "selected" : ""}>MT: Whisper</option></select>
+        <select data-f="asr" title="Speech recognition: the speech server (chunked, video ~20 s behind), or Apple's on-device recognizer streamed from a Mac with macOS 26 (video ~6 s behind; other languages than English are translated to English on the Mac, which needs that language downloaded there; the channel's language must be set or already detected; falls back to the speech server if the Mac doesn't answer or lacks the language)">
+        <option value="server" ${c.asr !== "apple" ? "selected" : ""}>ASR: server</option>
+        <option value="apple" ${c.asr === "apple" ? "selected" : ""}>ASR: Apple</option></select></td>
     </tr>`).join("");
 }
 async function save(id, field, value) {

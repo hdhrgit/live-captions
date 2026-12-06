@@ -41,6 +41,7 @@ import av
 import numpy as np
 
 import adhoc
+import apple
 import asr
 import burn
 import cc608
@@ -100,6 +101,40 @@ HOLD_MIN_LEAD = float(os.environ.get("HOLD_MIN_LEAD", "15"))
 LONG_CHUNKS = {"delay": float(os.environ.get("LONG_DELAY", "50")), "min_lead": 35.0,
                "chunk_min": 20.0, "chunk_max": 28.0}
 STALL = float(os.environ.get("STALL", "60"))
+INPUT_HOLD = int(os.environ.get("INPUT_HOLD", "5"))   # see Session.input_loop
+# Channel option "asr": "apple": captions from the Apple speech server
+# (mac/apple-speech, URL in the relay setting "apple_url" or APPLE_URL;
+# other languages than English translated to English there), streamed
+# rather than chunked, so the video runs only
+# APPLE_DELAY behind the source. A cue whose final result comes in after its
+# speech has gone out is shown APPLE_MARGIN ahead of the output instead
+# (late rather than lost).
+# 6 s with the early pieces (APPLE_EARLY): 8525 for 5 min, 116 cues, none late.
+# Finals alone come at the end of a sentence (5-9 s) plus ~1 s, which needed 10.
+APPLE_DELAY = float(os.environ.get("APPLE_DELAY", "6"))
+# Translated channels show finals only (no early pieces); the Mac closes
+# text left open for APPLE_FINALIZE (5 s) so they come in pieces (Chinese
+# news ran 10-20 s per sentence: at 6 and 12 s most cues were late).
+APPLE_DELAY_TRANSLATED = float(os.environ.get("APPLE_DELAY_TRANSLATED", "8"))
+# Re-anchoring pauses playback, so only when the lead is nearly gone: a
+# bursty source (2 s segments arriving late) dipped a 5 s lead to 2-2.8 s.
+APPLE_MIN_LEAD = float(os.environ.get("APPLE_MIN_LEAD", "1.5"))
+# Start buffer of an Apple session (s): the input starts this much further
+# back and this much of the output is released at once, so the player starts
+# with it buffered. Off by default: it adds as much to the start and to the
+# delay, and the stalls it was for came from one flaky source (a Roku feed).
+APPLE_BURST = float(os.environ.get("APPLE_BURST", "0"))
+APPLE_MARGIN = float(os.environ.get("APPLE_MARGIN", "0.5"))
+# Show the start of a sentence before its final (English): the settled start
+# of the volatile text, all but its newest APPLE_EARLY_TAIL words, cut at a
+# clause end of at least APPLE_EARLY_MIN characters or at about a line
+# (Session.apple_early).
+APPLE_EARLY = os.environ.get("APPLE_EARLY", "1") == "1"
+APPLE_EARLY_TAIL = int(os.environ.get("APPLE_EARLY_TAIL", "2"))
+APPLE_EARLY_MIN = int(os.environ.get("APPLE_EARLY_MIN", "12"))
+APPLE_EARLY_CPS = 15.0   # speaking rate for timing early pieces (characters/s)
+# ... unless it is more than APPLE_MAX_LATE seconds late: then it is dropped.
+APPLE_MAX_LATE = float(os.environ.get("APPLE_MAX_LATE", "8"))
 # 708 centring mode when a channel doesn't set one. Channels DVR showed the
 # WebVTT subtitles with 608 + 708 embedded as well, so keep both by default.
 CC_CENTER = os.environ.get("CC_CENTER", "nbtsp")
@@ -362,6 +397,11 @@ class Session:
         self.min_lead = LONG_CHUNKS["min_lead"] if long else MIN_LEAD
         self.chunk_min = LONG_CHUNKS["chunk_min"] if long else CHUNK_MIN
         self.chunk_max = LONG_CHUNKS["chunk_max"] if long else CHUNK_MAX
+        self.apple = None   # apple.Stream while the channel uses the Apple speech server
+        self.apple_lang = None   # the language it was started for
+        self.apple_done = 0.0    # stream seconds up to which words have been shown
+        self.apple_prev = []     # the last volatile result's words
+        self.apple_shown = 0     # words of the sentence being spoken shown early
         # New session, new timeline: cues of an earlier session would hold
         # the new ones back (cue starts must keep increasing).
         for cues in channel.vtt_tracks.values():
@@ -374,8 +414,192 @@ class Session:
                         for fn in (self.input_loop, self.asr_loop, self.output_loop)]
 
     def start(self):
+        self.setup_apple()
         for t in self.threads:
             t.start()
+
+    def spoken(self):
+        """The audio's language as far as known: the channel's, else the one
+        detected on this source before (or the country's)."""
+        return self.ch.language if self.ch.language != "auto" else self.language
+
+    def setup_apple(self):
+        """Channel option "asr": "apple": stream to the Apple speech server
+        if it answers now and has the audio's language (another language than
+        English is translated to English on the Mac), then with the short
+        APPLE_DELAY; otherwise this session runs on the chunked backend
+        throughout. A server lost mid-session is reconnected with backoff,
+        the chunked backend covering the gap as far as the short delay
+        allows. The language must be known at the start (set on the channel,
+        or detected on this source before): the stream has no language
+        detection."""
+        if self.ch.cfg.get("asr") != "apple":
+            return
+        lang = self.spoken()
+        if not lang:
+            self.stats["apple"] = "not used: language unknown (set the channel's language)"
+            return
+        url = (cfg.settings if cfg else {}).get("apple_url") or apple.APPLE_URL
+        if not url:
+            self.stats["apple"] = "not used: no Apple speech URL (setting apple_url or APPLE_URL)"
+            return
+        h = apple.health(url)
+        if h is None:
+            log.warning("%s: Apple speech server %s not answering; chunked backend for this session", self.ch.id, url)
+            self.stats["apple"] = f"not used: {url} not answering at start"
+            return
+        ok, why = apple.supports(h, lang)
+        if not ok:
+            log.warning("%s: Apple speech not used: %s", self.ch.id, why)
+            self.stats["apple"] = f"not used: {why}"
+            return
+        self.delay = APPLE_DELAY if lang == "en" else APPLE_DELAY_TRANSLATED
+        self.min_lead, self.burst = APPLE_MIN_LEAD, APPLE_BURST
+        self.apple_lang = lang
+        self.apple = apple.Stream(url, self.apple_result, self.stop, self.ch.id, lang)
+        self.stats["apple"] = self.apple.stats
+        self.apple.start()
+        log.info("%s: Apple speech at %s (%s%s), delay %.0fs", self.ch.id, url, lang,
+                 " -> en" if lang != "en" else "", self.delay)
+
+    def apple_result(self, r, tm, arrived):
+        """A result from the Apple speech server (apple.Stream reader thread).
+        A final one becomes cues at once, placed on its words' times; with
+        APPLE_EARLY (English), clauses of the volatile results that have stopped
+        changing are shown before the final arrives (apple_early), and the
+        final then adds only the words after them."""
+        st = self.stats
+        if not r.get("final"):
+            st["apple_volatile"] = st.get("apple_volatile", 0) + 1
+            if APPLE_EARLY and (self.apple_lang or "en") == "en" and not self.use_source_cc:
+                self.apple_early(r, tm)
+            return
+        text = re.sub(r"\s+", " ", r.get("text") or "").strip()
+        if not text or self.use_source_cc:
+            return
+        translated = r.get("source_text") is not None
+        if translated:
+            text = apple.drop_repeats(text)
+        if (self.apple_lang or "en") != "en" and not translated:
+            # Not translated (e.g. the language pack went missing): no
+            # source-language text on the English track.
+            self.drop("apple_untranslated")
+            st["apple_last_error"] = r.get("translate_error") or "no translation"
+            return
+        if translated and r.get("translate_ms") is not None:
+            st["apple_translate_ms_last"] = r["translate_ms"]
+            st["apple_translate_s_sum"] = round(st.get("apple_translate_s_sum", 0) + r["translate_ms"] / 1000, 3)
+            st["apple_translate_count"] = st.get("apple_translate_count", 0) + 1
+        if tm.pts(float(r["start"])) is None:
+            return
+        st["apple_finals"] = st.get("apple_finals", 0) + 1
+        heard = tm.wall(float(r["end"]))
+        if heard is not None:   # speech end (arrived at the relay) -> final result
+            lat = max(0.0, arrived - heard)
+            st["apple_latency_last_s"] = round(lat, 2)
+            st["apple_latency_sum"] = round(st.get("apple_latency_sum", 0) + lat, 3)
+            st["apple_latency_count"] = st.get("apple_latency_count", 0) + 1
+        words = [w for w in r.get("words") or [] if len(w) == 3]
+        start, end = float(r["start"]), float(r["end"])
+        shown, self.apple_shown, self.apple_prev = self.apple_shown, 0, []
+        self.apple_done = max(self.apple_done, end)
+        if shown and not translated:
+            # Its first `shown` words went out early: only the rest.
+            words = apple.skip_words(words, shown) if words else []
+            if not words:
+                rest = text.split()[shown:]
+                if not rest:
+                    return
+                text = " ".join(rest)
+                start = max(start, end - len(text) / APPLE_EARLY_CPS)
+            else:
+                text, start = apple.join_words(words), words[0][1]
+        self.apple_show(text, start, end, words, tm, translated)
+
+    def apple_early(self, r, tm):
+        """Shows the settled start of the sentence being spoken, before its
+        final: words at the start of the volatile text that the last two
+        volatile results agree on, leaving the newest APPLE_EARLY_TAIL words
+        (still forming), cut at a clause end (, . ? ! ; :) of at least
+        APPLE_EARLY_MIN characters, else at about one caption line. Volatile
+        results carry no word times (one time range, in whole seconds, on the
+        Mac mini M4), so the piece is timed back from the end of the audio
+        heard at about APPLE_EARLY_CPS characters per second. Shown words are
+        never revised; the final adds only the words after them."""
+        text = re.sub(r"\s+", " ", r.get("text") or "").strip()
+        toks = text.split()
+        prev, self.apple_prev = self.apple_prev, toks
+        norm = lambda w: re.sub(r"\W", "", w.lower())  # noqa: E731
+        stable = 0
+        for x, y in zip(toks, prev):
+            if norm(x) != norm(y):
+                break
+            stable += 1
+        usable = min(stable, len(toks) - APPLE_EARLY_TAIL)
+        shown = self.apple_shown
+        if usable <= shown:
+            return
+        line = int(self.ch.cfg.get("vtt_chars", VTT_CHARS)) or 42
+        cut, chars = None, 0
+        for i, w in enumerate(toks[shown:usable]):
+            chars += len(w) + 1
+            if w[-1:] in ",.;:?!" and chars >= APPLE_EARLY_MIN:
+                cut = i
+            elif chars >= line:
+                cut = i if cut is None else cut
+                break
+        if cut is None:
+            return
+        chunk = toks[shown:shown + cut + 1]
+        after = len(" ".join(toks[shown + cut + 1:]))
+        end = float(r.get("end") or 0) - after / APPLE_EARLY_CPS
+        start = end - len(" ".join(chunk)) / APPLE_EARLY_CPS
+        self.apple_shown = shown + len(chunk)
+        self.stats["apple_early_cues"] = self.stats.get("apple_early_cues", 0) + 1
+        self.apple_show(" ".join(chunk), max(start, self.apple_done), max(end, self.apple_done + 0.5), [], tm, False)
+        self.apple_done = max(self.apple_done, end)
+
+    def apple_show(self, text, start, end, words, tm, translated):
+        """Cues for text spoken from start to end (stream seconds): pieces
+        on their own words' times (or, translated, spread over the speech),
+        shown late rather than lost if their time has passed."""
+        st = self.stats
+        a, b = tm.pts(start), tm.pts(end)
+        if a is None:
+            return
+        b = max(b, a + 1)
+        if self.ch.cfg.get("sentences", True):
+            texts = cc608.sentence_pieces(text, int(self.ch.cfg.get("vtt_chars", VTT_CHARS)) or 10 ** 6,
+                                          int(self.ch.cfg.get("vtt_lines", 2)))
+        else:
+            texts = [text]
+        times = None if translated else apple.piece_times(texts, words)
+        if times:   # each piece on its own words
+            pieces = [(tm.pts(s), max(tm.pts(e), tm.pts(s) + 1), t) for (s, e), t in zip(times, texts)]
+        else:       # translated, or no word times: spread over the speech in the result
+            pieces = self.place(a, b, text, [(tm.pts(s), tm.pts(e)) for s, e in apple.regions(words)])
+        anchor = self.anchor
+        speech_wall = tm.wall(start)
+        with self.vtt_lock:
+            for i, (pa, pb, t) in enumerate(pieces):
+                shift = 0
+                if anchor:
+                    floor = anchor[1] + int((time.monotonic() - anchor[0] + APPLE_MARGIN) * TICKS)
+                    shift = max(0, floor - pa)
+                if shift > APPLE_MAX_LATE * TICKS:
+                    self.drop("apple_stale")
+                    continue
+                if shift:
+                    st["apple_late_cues"] = st.get("apple_late_cues", 0) + 1
+                    st["apple_late_s_sum"] = round(st.get("apple_late_s_sum", 0) + shift / TICKS, 3)
+                self.speech_end = b + shift
+                self.emit(pa + shift, pb + shift, t)
+                if i == 0 and anchor and speech_wall is not None:
+                    # Speech arrived at the relay -> its caption on screen.
+                    e2e = anchor[0] + (pa + shift - anchor[1]) / TICKS - speech_wall
+                    st["apple_e2e_last_s"] = round(e2e, 2)
+                    st["apple_e2e_sum"] = round(st.get("apple_e2e_sum", 0) + e2e, 3)
+                    st["apple_e2e_count"] = st.get("apple_e2e_count", 0) + 1
 
     # ------------------------------------------------------------ input ---
 
@@ -388,7 +612,14 @@ class Session:
                 options = {"user_agent": headers.get("user_agent") or "Mozilla/5.0",
                            "reconnect": "1", "reconnect_streamed": "1", "reconnect_delay_max": "10",
                            # Start this far back so the backlog covers the delay.
-                           "live_start_index": str(self.ch.live_start_index)}
+                           "live_start_index": str(self.ch.live_start_index),
+                           # A live playlist that stops advancing (a Roku feed's
+                           # variant URL went stale mid-session and the demuxer
+                           # waited on it for good) ends the input after this many
+                           # reloads (half a segment each without news, ~10 s here),
+                           # instead of after STALL (60 s) with
+                           # a session restart; the retry opens the master again.
+                           "m3u8_hold_counters": str(INPUT_HOLD)}
                 if headers.get("referer"):
                     options["headers"] = f"Referer: {headers['referer']}\r\n"
                 # Feeds of this channel, best first; rotate through them on errors.
@@ -401,14 +632,19 @@ class Session:
                 if self.anchor is None and ".m3u" not in url.split("?")[0]:
                     # A plain TS stream (e.g. an HDHomeRun tuner) has no
                     # backlog: build the whole delay up front, under the card.
-                    self.start_delay = self.delay
+                    # (plus the start buffer, released at once when it ends)
+                    self.start_delay = self.delay + self.burst
                 if "live_start_index" not in self.ch.cfg and self.anchor is None:
                     # Start as far back as the delay plus the burst needs.
                     durs = segment_durations(url, headers)
                     if durs:
                         seg = max(durs)
                         k, back = 0, 0.0
-                        while k < len(durs) and back < self.delay + BURST + seg:
+                        # Apple speech: only what the output delay and the start
+                        # buffer need (its captions don't wait for chunks).
+                        need = (max(0.0, self.delay - self.start_delay + self.burst) if self.apple
+                                else self.delay + BURST + seg)
+                        while k < len(durs) and (k == 0 or back < need):
                             k += 1
                             back += durs[-k]
                         options["live_start_index"] = str(-k)
@@ -532,6 +768,9 @@ class Session:
                 buf, buf_start, buf_len = [], None, 0
                 continue
             start, samples = item
+            if self.apple is not None and self.spoken() == self.apple_lang and self.apple.feed(start, samples):
+                buf, buf_start, buf_len = [], None, 0   # streamed: no chunks
+                continue
             if start is not None and buf_start is not None:
                 expected = buf_start + buf_len * TICKS // SR
                 if abs(start - expected) > TICKS // 5:  # gap: restart buffer
@@ -1480,6 +1719,21 @@ def metrics():
         add("relay_channel_captions_total", s.get("captions"), lab, "counter")
         for reason, n in (s.get("dropped") or {}).items():
             add("relay_channel_chunks_dropped_total", n, dict(lab, reason=reason), "counter")
+        if isinstance(s.get("apple"), dict):
+            add("relay_channel_apple_up", int(s["apple"].get("state") == "connected"), lab)
+            add("relay_channel_apple_reconnects_total", max(0, s["apple"].get("connects", 0) - 1), lab, "counter")
+            add("relay_channel_apple_dropped_audio_seconds_total", s["apple"].get("dropped_s"), lab, "counter")
+            add("relay_channel_apple_finals_total", s.get("apple_finals", 0), lab, "counter")
+            add("relay_channel_apple_latency_last_seconds", s.get("apple_latency_last_s"), lab)
+            add("relay_channel_apple_latency_seconds_sum", s.get("apple_latency_sum", 0), lab, "counter")
+            add("relay_channel_apple_latency_seconds_count", s.get("apple_latency_count", 0), lab, "counter")
+            add("relay_channel_apple_e2e_last_seconds", s.get("apple_e2e_last_s"), lab)
+            add("relay_channel_apple_e2e_seconds_sum", s.get("apple_e2e_sum", 0), lab, "counter")
+            add("relay_channel_apple_e2e_seconds_count", s.get("apple_e2e_count", 0), lab, "counter")
+            add("relay_channel_apple_late_cues_total", s.get("apple_late_cues", 0), lab, "counter")
+            add("relay_channel_apple_late_seconds_sum", s.get("apple_late_s_sum", 0), lab, "counter")
+            add("relay_channel_apple_translate_seconds_sum", s.get("apple_translate_s_sum", 0), lab, "counter")
+            add("relay_channel_apple_translate_seconds_count", s.get("apple_translate_count", 0), lab, "counter")
         add("relay_channel_segmenter_resumes_total", st.get("segmenter_resumes"), lab, "counter")
         add("relay_channel_worker_cpu_seconds_total", cpu, lab, "counter")
         add("relay_channel_worker_rss_bytes", rss, lab)
